@@ -567,7 +567,7 @@ private fun ActionsRow(details: VideoDetails, callbacks: WatchCallbacks) {
         }
         item {
             ActionChip(if (saved) Icons.Filled.WatchLater else Icons.Outlined.WatchLater, if (saved) "Saved" else "Save") {
-                container.library.toggleWatchLater(video)
+                container.toggleWatchLater(video)
             }
         }
         item { ActionChip(Icons.Outlined.Headphones, "Background", onClick = callbacks.onBackground) }

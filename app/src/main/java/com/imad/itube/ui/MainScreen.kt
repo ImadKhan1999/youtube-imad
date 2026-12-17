@@ -6,6 +6,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -134,11 +135,19 @@ fun MainScreen(
             openVideo = { v -> controller.play(v); ui.expand() },
             playQueue = { items, index, title -> controller.playQueue(items, index, title); ui.expand() },
             openChannel = { url -> ui.collapse(); nav.navigate("channel/${Uri.encode(url)}") },
-            openPlaylist = { url -> ui.collapse(); nav.navigate("playlist/${Uri.encode(url)}") },
+            openPlaylist = { url ->
+                ui.collapse()
+                // Watch later and Liked videos are the account's own lists, with their own screen.
+                when (Uri.parse(url).getQueryParameter("list")) {
+                    "WL" -> nav.navigate("list/WatchLater")
+                    "LL" -> nav.navigate("list/Liked")
+                    else -> nav.navigate("playlist/${Uri.encode(url)}")
+                }
+            },
             openSearch = { nav.navigate("search") },
             openNotifications = { nav.navigate("notifications") { launchSingleTop = true } },
             openCast = { showCast = true },
-            toggleWatchLater = container.library::toggleWatchLater,
+            toggleWatchLater = container::toggleWatchLater,
             isInWatchLater = { url -> container.library.data.value.watchLater.any { it.url == url } },
             share = host.share,
             download = { v -> downloadRequest = DownloadRequest.Single(v, emptyList()) },
@@ -256,6 +265,7 @@ fun MainScreen(
 private fun BottomBar(nav: NavHostController) {
     val entry by nav.currentBackStackEntryAsState()
     val current = entry?.destination?.route
+    val account by LocalContext.current.appContainer.accountStore.account.collectAsState()
     Column(Modifier.background(Yt.colors.background)) {
         HorizontalDivider(color = Yt.colors.divider, thickness = 0.5.dp)
         // YouTube's bar is much shorter than Material's 80dp NavigationBar.
@@ -276,12 +286,27 @@ private fun BottomBar(nav: NavHostController) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    Icon(
-                        if (selected) tab.selectedIcon else tab.icon,
-                        contentDescription = null,
-                        tint = Yt.colors.textPrimary,
-                        modifier = Modifier.size(24.dp),
-                    )
+                    val photo = account?.avatar
+                    if (tab.route == "you" && photo != null) {
+                        // Signed in, the You tab shows the account's photo, like YouTube.
+                        com.imad.itube.ui.components.Avatar(
+                            photo,
+                            24.dp,
+                            name = account?.name,
+                            modifier = if (selected) {
+                                Modifier.border(1.5.dp, Yt.colors.textPrimary, androidx.compose.foundation.shape.CircleShape)
+                            } else {
+                                Modifier
+                            },
+                        )
+                    } else {
+                        Icon(
+                            if (selected) tab.selectedIcon else tab.icon,
+                            contentDescription = null,
+                            tint = Yt.colors.textPrimary,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
                     Text(tab.label, fontSize = 10.sp, color = Yt.colors.textPrimary, maxLines = 1)
                 }
             }
@@ -305,6 +330,7 @@ private fun NavGraph(
         composable("you") {
             LibraryScreen(
                 onOpenList = { nav.navigate("list/${it.name}") },
+                onOpenPlaylists = { nav.navigate("playlists") },
                 onOpenDownloads = { nav.navigate("downloads") },
                 onOpenSettings = { nav.navigate("settings") },
                 onSignIn = { nav.navigate("signin") },
@@ -325,6 +351,7 @@ private fun NavGraph(
             val list = runCatching { VideoList.valueOf(e.arguments?.getString("name").orEmpty()) }.getOrDefault(VideoList.History)
             VideoListScreen(list, onBack = back)
         }
+        composable("playlists") { com.imad.itube.ui.library.PlaylistsScreen(onBack = back) }
         composable("downloads") { DownloadsScreen(onBack = back, onPlayed = ui::expand) }
         composable("settings") { SettingsScreen(onBack = back) }
         composable("notifications") { NotificationsScreen(onBack = back) }

@@ -2,6 +2,7 @@ package com.imad.itube.account
 
 import com.imad.itube.data.model.ChannelItem
 import com.imad.itube.data.model.ItemPage
+import com.imad.itube.data.model.PlaylistItem
 import com.imad.itube.data.model.VideoItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -136,7 +137,86 @@ class YouTubeAccount(private val http: OkHttpClient, private val store: AccountS
             name = header.text("accountName") ?: current.name,
             handle = header.text("channelHandle") ?: current.handle,
             avatar = header.at("accountPhoto").lastImage() ?: current.avatar,
+            // The "Your channel" entry of the account menu links to the channel by its UC… id.
+            channelId = res.findAll("browseEndpoint").firstNotNullOfOrNull { e ->
+                e.str("browseId")?.takeIf { it.startsWith("UC") && it.length == 24 }
+            } ?: current.channelId,
         )
+    }
+
+    /**
+     * The account's playlists, as on youtube.com/feed/playlists: Watch later and Liked videos
+     * first, then the playlists the account made or saved.
+     */
+    suspend fun playlists(continuation: String? = null): ItemPage<PlaylistItem> {
+        var res = browse(if (continuation == null) "FEplaylist_aggregation" else null, continuation)
+        var items = parsePlaylists(res)
+        if (items.isEmpty() && continuation == null) {
+            // Older layouts kept them on the library page.
+            res = runCatching { browse("FElibrary", null) }.getOrNull() ?: res
+            items = parsePlaylists(res)
+        }
+        return ItemPage(items, continuationToken(res))
+    }
+
+    /** Adds a video to, or removes it from, one of the account's playlists (WL = Watch later). */
+    suspend fun editPlaylist(playlistId: String, videoId: String, add: Boolean) {
+        if (!isSignedIn) return
+        call("browse/edit_playlist") {
+            buildJsonObject {
+                put("playlistId", playlistId)
+                putJsonArray("actions") {
+                    add(
+                        buildJsonObject {
+                            if (add) {
+                                put("action", "ACTION_ADD_VIDEO")
+                                put("addedVideoId", videoId)
+                            } else {
+                                put("action", "ACTION_REMOVE_VIDEO_BY_VIDEO_ID")
+                                put("removedVideoId", videoId)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    private fun parsePlaylists(res: JsonElement): List<PlaylistItem> {
+        val out = LinkedHashMap<String, PlaylistItem>()
+        res.findAll("lockupViewModel").forEach { v ->
+            if (v.str("contentType") != "LOCKUP_CONTENT_TYPE_PLAYLIST") return@forEach
+            val id = v.str("contentId") ?: return@forEach
+            val meta = v.at("metadata", "lockupMetadataViewModel")
+            val rows = (meta.at("metadata", "contentMetadataViewModel", "metadataRows") as? JsonArray).orEmpty()
+                .flatMap { row -> (row.at("metadataParts") as? JsonArray).orEmpty().mapNotNull { it.text("text") } }
+            val image = v.at("contentImage")
+            val thumb = image?.findFirst("primaryThumbnail")?.findFirst("image").lastImage()
+                ?: image?.findFirst("image").lastImage()
+            val badge = image?.findAll("thumbnailBadgeViewModel")?.firstNotNullOfOrNull { it.str("text") }
+            out.getOrPut(id) {
+                PlaylistItem(
+                    url = "https://www.youtube.com/playlist?list=$id",
+                    title = meta.text("title").orEmpty(),
+                    thumbnail = thumb,
+                    uploaderName = rows.firstOrNull { !it.contains("video", ignoreCase = true) && !it.startsWith("View") },
+                    videoCount = parseCount(badge).takeIf { badge?.any(Char::isDigit) == true } ?: -1,
+                )
+            }
+        }
+        (res.findAll("gridPlaylistRenderer") + res.findAll("playlistRenderer")).forEach { p ->
+            val id = p.str("playlistId") ?: return@forEach
+            out.getOrPut(id) {
+                PlaylistItem(
+                    url = "https://www.youtube.com/playlist?list=$id",
+                    title = p.text("title").orEmpty(),
+                    thumbnail = p.at("thumbnail").lastImage() ?: p.at("thumbnails", 0).lastImage(),
+                    uploaderName = p.text("shortBylineText"),
+                    videoCount = p.str("videoCount")?.toLongOrNull() ?: parseCount(p.text("videoCountText")),
+                )
+            }
+        }
+        return out.values.filter { it.title.isNotBlank() }
     }
 
     /** Likes, dislikes or clears the rating of a video. Does nothing signed out. */
@@ -190,6 +270,15 @@ class YouTubeAccount(private val http: OkHttpClient, private val store: AccountS
     suspend fun list(browseId: String, continuation: String? = null): ItemPage<VideoItem> {
         val res = browse(if (continuation == null) browseId else null, continuation)
         return ItemPage(parseVideos(res), continuationToken(res))
+    }
+
+    /** One of the account's playlists (private ones too), with its title. */
+    suspend fun playlist(playlistId: String): Pair<String?, ItemPage<VideoItem>> {
+        val res = browse("VL$playlistId", null)
+        val title = res.text("metadata", "playlistMetadataRenderer", "title")
+            ?: res.findFirst("pageHeaderViewModel")?.findFirst("dynamicTextViewModel").text("text")
+            ?: res.findFirst("playlistHeaderRenderer").text("title")
+        return title to ItemPage(parseVideos(res), continuationToken(res))
     }
 
     private fun continuationToken(res: JsonElement): String? =

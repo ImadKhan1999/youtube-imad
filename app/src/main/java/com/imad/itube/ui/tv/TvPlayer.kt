@@ -443,7 +443,7 @@ fun TvPlayerScreen(onExit: () -> Unit) {
                             }
                             Spacer(Modifier.width(12.dp))
                             TvControlButton(if (saved) Icons.Filled.WatchLater else Icons.Outlined.WatchLater, if (saved) "Saved" else "Watch later") {
-                                container.library.toggleWatchLater(video)
+                                container.toggleWatchLater(video)
                             }
                             Spacer(Modifier.width(12.dp))
                             val subscribed = container.library.isSubscribed(details.channelUrl)

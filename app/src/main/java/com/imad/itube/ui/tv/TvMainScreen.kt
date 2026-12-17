@@ -130,11 +130,19 @@ fun TvMainScreen(ui: MainUiState) {
             openVideo = { v -> controller.play(v); ui.expand() },
             playQueue = { items, index, title -> controller.playQueue(items, index, title); ui.expand() },
             openChannel = { url -> ui.collapse(); nav.navigate("channel/${Uri.encode(url)}") },
-            openPlaylist = { url -> ui.collapse(); nav.navigate("playlist/${Uri.encode(url)}") },
+            openPlaylist = { url ->
+                ui.collapse()
+                // Watch later and Liked videos are the account's own lists, with their own screen.
+                when (Uri.parse(url).getQueryParameter("list")) {
+                    "WL" -> nav.navigate("list/WatchLater")
+                    "LL" -> nav.navigate("list/Liked")
+                    else -> nav.navigate("playlist/${Uri.encode(url)}")
+                }
+            },
             openSearch = { nav.navigate("search") { launchSingleTop = true } },
             openNotifications = { nav.navigate("notifications") { launchSingleTop = true } },
             openCast = {},
-            toggleWatchLater = container.library::toggleWatchLater,
+            toggleWatchLater = container::toggleWatchLater,
             isInWatchLater = { url -> container.library.data.value.watchLater.any { it.url == url } },
             share = { _, _ -> },
             download = { },
