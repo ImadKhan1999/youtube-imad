@@ -127,15 +127,18 @@ class YouTubeRepository {
     }
 
     /**
-     * A mixed "All" feed: the first page of several categories, interleaved so the feed
-     * does not start with twenty music videos in a row.
+     * Everything the signed-out "All" feed picks from: the first two pages of several category
+     * charts. HomeFeed shuffles it and puts videos you haven't seen first.
      */
-    suspend fun homeMix(): List<FeedItem> = coroutineScope {
+    suspend fun homePool(): List<FeedItem> = coroutineScope {
         val sources = listOf(Kiosk.Music, Kiosk.Gaming, Kiosk.Movies, Kiosk.Podcasts, Kiosk.Live)
-        val lists = sources.map { k -> async { runCatching { kiosk(k).items }.getOrDefault(emptyList()) } }
-            .awaitAll()
+        val firsts = sources.map { k -> async { runCatching { kiosk(k) }.getOrNull() } }.awaitAll()
+        val seconds = firsts.map { page ->
+            async { page?.next?.let { c -> runCatching { kioskMore(c).items }.getOrNull() }.orEmpty() }
+        }.awaitAll()
+        val lists = firsts.mapIndexed { i, page -> page?.items.orEmpty() + seconds[i] }
         if (lists.all { it.isEmpty() }) throw IllegalStateException("Couldn't load the home feed")
-        interleave(lists).distinctBy { it.url }
+        lists.flatten().distinctBy { it.url }
     }
 
     // ---- Search ------------------------------------------------------------------------
