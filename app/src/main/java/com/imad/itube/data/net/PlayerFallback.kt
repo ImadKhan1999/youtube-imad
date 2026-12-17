@@ -95,13 +95,15 @@ internal class PlayerFallback(
      * Tries the backup clients in order. Returns the first answer with playable streams for
      * [originalBody]'s video, or null if none had any.
      */
-    fun retry(originalBody: ByteArray): String? {
+    fun retry(originalBody: ByteArray, normalStreamsRefused: Boolean = false): String? {
         val original = runCatching { json.parseToJsonElement(String(originalBody, Charsets.UTF_8)).jsonObject }
             .getOrNull() ?: return null
         val videoId = original.string("videoId") ?: return null
         val cookies = accountCookies()?.takeIf { it.contains("SAPISID") || it.contains("__Secure-3PAPISID") }
         val clients = buildList {
-            add(ANDROID_VR)
+            // Android VR is under the same "first megabyte only" stream experiment as VISIONOS,
+            // so when that is why we are here it goes last among the direct-URL clients.
+            if (!normalStreamsRefused) add(ANDROID_VR)
             if (cookies != null) {
                 add(TV.signedIn())
                 add(WEB_SAFARI.signedIn())
@@ -110,10 +112,11 @@ internal class PlayerFallback(
             add(TV)
             add(WEB_PO)
             add(MWEB_PO)
+            if (normalStreamsRefused) add(ANDROID_VR)
             add(IOS)
         }
         val report = ArrayList<String>()
-        report += "VISIONOS: refused"
+        report += if (normalStreamsRefused) "VISIONOS: streams refused mid-video (403)" else "VISIONOS: refused"
         lastUsed = null
         if (accountCookies() != null && cookies == null) report += "account: no SAPISID cookie"
         if (cookies != null) {
@@ -377,6 +380,29 @@ internal class PlayerFallback(
         @Volatile
         var lastUsed: String? = null
             private set
+
+        /**
+         * When YouTube last refused a VISIONOS stream URL partway through a video (HTTP 403).
+         *
+         * YouTube runs experiments (seen across NewPipe, yt-dlp and others since autumn 2026) where
+         * stream URLs of the VISIONOS and Android VR clients only serve about the first megabyte
+         * without a streaming PO token, so playback stops with a 403 after 30 to 60 seconds. They
+         * come and go per session, which is why the error only shows up sometimes. While one is
+         * active, stream requests go to the backup clients first (web clients get a PO token).
+         */
+        @Volatile
+        private var normalStreamsRefusedAt = 0L
+
+        /** VISIONOS stream URLs were refused mid-video: use backup clients for a while. */
+        fun markNormalStreamsRefused() {
+            normalStreamsRefusedAt = System.currentTimeMillis()
+        }
+
+        /** True while VISIONOS streams are being refused, so its answer shouldn't be used. */
+        fun bypassNormalClient(): Boolean =
+            System.currentTimeMillis() - normalStreamsRefusedAt < BYPASS_MS
+
+        private const val BYPASS_MS = 30 * 60 * 1000L
 
         /** Backup clients whose stream URLs YouTube refused (HTTP 403) this session; skipped from now on. */
         private val badClients: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
