@@ -41,6 +41,15 @@ class NewPipeDownloader(context: android.content.Context, private val client: Ok
             values.forEach { builder.addHeader(name, it) }
         }
 
+        // VISIONOS stream URLs are being cut off after the first megabyte right now (see
+        // PlayerFallback.markNormalStreamsRefused): ask the backup clients first.
+        val sent = request.dataToSend()
+        if (PlayerFallback.bypassNormalClient() && playerFallback.isStreamRequest(url, sent)) {
+            playerFallback.retry(sent!!, normalStreamsRefused = true)?.let { text ->
+                return Response(200, "OK", emptyMap(), text, url)
+            }
+        }
+
         client.newCall(builder.build()).execute().use { response ->
             if (response.code == 429) {
                 throw ReCaptchaException("reCaptcha challenge requested", url)
