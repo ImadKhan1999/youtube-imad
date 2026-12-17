@@ -21,6 +21,7 @@ import com.imad.itube.data.SkipSegment
 import com.imad.itube.data.SponsorBlock
 import com.imad.itube.data.YouTubeRepository
 import com.imad.itube.data.model.VideoDetails
+import com.imad.itube.data.net.PlayerFallback
 import com.imad.itube.data.model.VideoItem
 import com.imad.itube.data.store.LibraryStore
 import com.imad.itube.data.store.SettingsStore
@@ -35,6 +36,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.stream.StreamInfo
 
 /** What the watch page and mini player render. */
@@ -114,7 +116,14 @@ class PlayerController(
     val currentInfo: StreamInfo? get() = info
     private var loadJob: Job? = null
     private var errorRetries = 0
-    private var fallbackRetries = 0
+
+    /** Stream-refused (403) recoveries for this video, and where the last one resumed. */
+    private var recoveries = 0
+    private var recoveredAt = -1L
+
+    /** When the current stream URLs stop working (their `expire=`), and the network they were made for. */
+    private var streamsExpireAt = Long.MAX_VALUE
+    private var streamsNetwork: android.net.Network? = null
     private val skipped = HashSet<Long>()
 
     /** Shown by the UI as a snackbar, e.g. "Skipped sponsor". */
@@ -125,9 +134,14 @@ class PlayerController(
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) onEnded()
-                if (playbackState == Player.STATE_READY) {
-                    errorRetries = 0
-                    fallbackRetries = 0
+                if (playbackState == Player.STATE_READY) errorRetries = 0
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                // Resuming after a long pause: stream URLs last about six hours. Get fresh ones
+                // now rather than waiting for YouTube to refuse the next request.
+                if (playWhenReady && System.currentTimeMillis() > streamsExpireAt - EXPIRY_MARGIN_MS) {
+                    refreshStreams("stream URLs expired")
                 }
             }
 
@@ -137,18 +151,15 @@ class PlayerController(
                     _state.update { it.copy(error = "Couldn't play this file: ${error.errorCodeName}") }
                     return
                 }
-                // On a VPN the streams may come from a backup client (see PlayerFallback). If
-                // YouTube refuses that client's stream URLs, drop it and try the next one.
-                if (isForbidden(error) && fallbackRetries < 8 && _state.value.item != null &&
-                    com.imad.itube.data.net.PlayerFallback.markLastUsedBad() != null
-                ) {
-                    fallbackRetries++
-                    val position = player.currentPosition
-                    _state.value.item?.let { load(it, position, keepState = true) }
+                // YouTube refused a stream request (HTTP 403) partway through: get streams that
+                // work and carry on from the same spot instead of showing an error.
+                val refusedUrl = forbiddenUrl(error)
+                if (refusedUrl != null && recoveries < MAX_RECOVERIES && _state.value.item != null && !_state.value.isLive) {
+                    recoveries++
+                    refreshStreams(onForbidden(refusedUrl))
                     return
                 }
-                // Stream URLs expire after a few hours and YouTube sometimes answers 403;
-                // fetching fresh URLs and resuming fixes most of these.
+                // Other errors (and 403s that keep coming back): fetch fresh URLs once.
                 if (errorRetries < 1 && _state.value.item != null) {
                     errorRetries++
                     val position = player.currentPosition
@@ -179,17 +190,73 @@ class PlayerController(
         return buildString {
             append("Playback error: ").append(error.errorCodeName)
             if (!hint.isNullOrBlank()) append("\n").append(hint)
-            com.imad.itube.data.net.PlayerFallback.lastReport?.let { append("\n\nBackup methods: ").append(it) }
+            PlayerFallback.lastReport?.let { append("\n\nBackup methods: ").append(it) }
         }
     }
 
-    private fun isForbidden(error: PlaybackException): Boolean {
+    /** The stream URL YouTube answered 403 for, if that is what [error] is. */
+    private fun forbiddenUrl(error: PlaybackException): String? {
         var e: Throwable? = error
         while (e != null) {
-            if (e is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException && e.responseCode == 403) return true
+            if (e is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException && e.responseCode == 403) {
+                return e.dataSpec.uri.toString()
+            }
             e = e.cause?.takeIf { it !== e }
         }
-        return false
+        return null
+    }
+
+    /**
+     * Works out why [url] was refused and makes the next stream request avoid it. Returns the
+     * reason, for the log.
+     *
+     * - The URLs expired (paused for hours) or the phone changed network (URLs are tied to the IP
+     *   they were made for): fresh URLs from the same client are all it takes.
+     * - A backup client's URL (VPN): that client is dropped for the session and the next is tried.
+     * - A fresh VISIONOS URL on the same network: YouTube's "first megabyte only" experiment, which
+     *   is what stops videos after 30 to 60 seconds now and then. The backup clients are used for
+     *   a while (see PlayerFallback.markNormalStreamsRefused).
+     */
+    private fun onForbidden(url: String): String {
+        val normalClient = YoutubeParsingHelper.isVisionOsStreamingUrl(url)
+        return when {
+            System.currentTimeMillis() > streamsExpireAt - EXPIRY_MARGIN_MS -> "stream URLs expired"
+            networkChanged() -> "network changed"
+            !normalClient && PlayerFallback.markLastUsedBad() != null -> "backup client refused"
+            normalClient -> {
+                PlayerFallback.markNormalStreamsRefused()
+                "VISIONOS streams refused"
+            }
+            else -> "stream refused"
+        }
+    }
+
+    private fun activeNetwork(): android.net.Network? =
+        runCatching { app.getSystemService<ConnectivityManager>()?.activeNetwork }.getOrNull()
+
+    private fun networkChanged(): Boolean {
+        val then = streamsNetwork ?: return false
+        val now = activeNetwork() ?: return false
+        return then != now
+    }
+
+    /** Fetches the video's streams again and continues from where it was, keeping quality and captions. */
+    private fun refreshStreams(reason: String) {
+        val item = _state.value.item ?: return
+        if (_state.value.offline || _state.value.isLive) return
+        val position = player.currentPosition.coerceAtLeast(0)
+        Log.w(TAG, "Refreshing streams at ${position}ms: $reason")
+        recoveredAt = position
+        streamsExpireAt = Long.MAX_VALUE
+        load(item, position, keepState = true)
+    }
+
+    /** `expire=` (seconds) of a googlevideo URL, in ms, or null. */
+    private fun expiryOf(url: String?): Long? {
+        if (url == null || !url.contains("googlevideo.com")) return null
+        val v = Uri.parse(url).getQueryParameter("expire")
+            ?: Regex("/expire/(\\d+)").find(url)?.groupValues?.get(1)
+        return v?.toLongOrNull()?.times(1000)
     }
 
     // ---- public API ---------------------------------------------------------------------
@@ -210,7 +277,10 @@ class PlayerController(
             return
         }
         errorRetries = 0
-        fallbackRetries = 0
+        recoveries = 0
+        recoveredAt = -1L
+        streamsExpireAt = Long.MAX_VALUE
+        streamsNetwork = null
         skipped.clear()
         player.stop()
         player.clearMediaItems()
@@ -232,6 +302,7 @@ class PlayerController(
     fun playLocal(item: VideoItem, uri: Uri) {
         loadJob?.cancel()
         errorRetries = 0
+        streamsExpireAt = Long.MAX_VALUE
         info = null
         player.stop()
         player.clearMediaItems()
@@ -255,6 +326,7 @@ class PlayerController(
         val item = _state.value.item ?: return
         if (_state.value.offline) return
         errorRetries = 0
+        recoveries = 0
         _state.update { it.copy(error = null, loading = true) }
         load(item, player.currentPosition.coerceAtLeast(0), keepState = true)
     }
@@ -368,6 +440,7 @@ class PlayerController(
     /** Stops playback entirely (the mini player's ✕). */
     fun close() {
         loadJob?.cancel()
+        streamsExpireAt = Long.MAX_VALUE
         player.stop()
         player.clearMediaItems()
         info = null
@@ -461,6 +534,9 @@ class PlayerController(
         try {
             val source = sourceBuilder.build(info, video, audio, s.captions, metadata)
             val playWhenReady = if (keepPlayWhenReady) player.playWhenReady else true
+            streamsExpireAt = listOfNotNull(expiryOf(video?.content), expiryOf(audio?.content), expiryOf(info.hlsUrl))
+                .minOrNull() ?: Long.MAX_VALUE
+            streamsNetwork = activeNetwork()
             player.setMediaSource(source, startPosition)
             player.playbackParameters = PlaybackParameters(s.speed)
             player.repeatMode = if (s.loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
@@ -476,6 +552,12 @@ class PlayerController(
     private suspend fun sponsorTicker() {
         while (true) {
             delay(400)
+            // A recovery counts as done once the video has played on well past that point, so a
+            // later, unrelated 403 gets its own full set of attempts.
+            if (recoveredAt >= 0 && player.isPlaying && player.currentPosition > recoveredAt + 20_000) {
+                recoveries = 0
+                recoveredAt = -1L
+            }
             val segments = _state.value.skipSegments
             if (segments.isEmpty() || !player.isPlaying) continue
             val pos = player.currentPosition
@@ -510,5 +592,11 @@ class PlayerController(
 
     private companion object {
         const val TAG = "PlayerController"
+
+        /** 403s in a row one video may recover from before the error is shown. */
+        const val MAX_RECOVERIES = 6
+
+        /** Refresh URLs this long before they expire. */
+        const val EXPIRY_MARGIN_MS = 60_000L
     }
 }
