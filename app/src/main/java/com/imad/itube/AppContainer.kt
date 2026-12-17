@@ -84,6 +84,29 @@ class AppContainer(val app: Application) {
         appScope.launch { runCatching { account.setSubscribed(channel.url, subscribe) } }
     }
 
+    /** Re-reads the account's name, photo and channel. */
+    fun refreshProfile() {
+        appScope.launch { runCatching { accountStore.save(account.profile()) } }
+    }
+
+    /** Saves or unsaves a video here, and in the account's Watch later when signed in. */
+    fun toggleWatchLater(video: com.imad.itube.data.model.VideoItem) {
+        val add = library.data.value.watchLater.none { it.url == video.url }
+        library.toggleWatchLater(video)
+        syncWatchLater(video, add)
+    }
+
+    /** Removes a video from Watch later here and on the account, wherever it was saved. */
+    fun removeFromWatchLater(video: com.imad.itube.data.model.VideoItem) {
+        if (library.data.value.watchLater.any { it.url == video.url }) library.toggleWatchLater(video)
+        syncWatchLater(video, add = false)
+    }
+
+    private fun syncWatchLater(video: com.imad.itube.data.model.VideoItem, add: Boolean) {
+        val id = videoIdOf(video.url) ?: return
+        appScope.launch { runCatching { account.editPlaylist("WL", id, add) } }
+    }
+
     fun signOut() {
         accountStore.save(null)
         android.webkit.CookieManager.getInstance().removeAllCookies(null)
@@ -116,4 +139,15 @@ class AppContainer(val app: Application) {
             }
         }
     }
+}
+
+/** The 11-character id of a watch / shorts / youtu.be URL, or null. */
+fun videoIdOf(url: String): String? {
+    val id = when {
+        "v=" in url -> url.substringAfter("v=")
+        "/shorts/" in url -> url.substringAfter("/shorts/")
+        "youtu.be/" in url -> url.substringAfter("youtu.be/")
+        else -> return null
+    }.take(11)
+    return id.takeIf { it.length == 11 }
 }

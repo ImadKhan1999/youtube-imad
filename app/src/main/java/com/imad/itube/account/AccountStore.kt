@@ -18,6 +18,8 @@ data class Account(
     val name: String? = null,
     val handle: String? = null,
     val avatar: String? = null,
+    /** The account's own channel (UC…), or null when it has none. */
+    val channelId: String? = null,
 )
 
 /** Keeps the account in the app's private storage (never on shared storage, never in backups). */

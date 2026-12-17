@@ -19,6 +19,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.imad.itube.AppContainer
 import com.imad.itube.appContainer
+import com.imad.itube.data.model.FeedItem
 import com.imad.itube.data.model.ItemPage
 import com.imad.itube.data.model.PlaylistDetails
 import com.imad.itube.data.model.VideoItem
@@ -36,17 +37,47 @@ import kotlinx.coroutines.flow.asStateFlow
 
 class PlaylistViewModel(container: AppContainer, url: String) : ViewModel() {
     private val repo = container.repository
+    private val account = container.account
+    private val accountStore = container.accountStore
     private val _details = MutableStateFlow<PlaylistDetails?>(null)
     val details = _details.asStateFlow()
+
+    /** True once the playlist came from the signed-in account (private playlists only open that way). */
+    private var fromAccount = false
 
     val paged = Paged(
         viewModelScope,
         first = {
-            val d = repo.playlist(url)
-            _details.value = d
-            ItemPage(d.firstPage.items, d.firstPage.next)
+            try {
+                val d = repo.playlist(url)
+                _details.value = d
+                ItemPage(d.firstPage.items, d.firstPage.next)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                val id = android.net.Uri.parse(url).getQueryParameter("list")
+                if (id == null || !account.isSignedIn) throw e
+                val (title, page) = runCatching { account.playlist(id) }.getOrElse { throw e }
+                if (page.items.isEmpty() && title == null) throw e
+                fromAccount = true
+                _details.value = PlaylistDetails(
+                    url = url,
+                    title = title ?: "Playlist",
+                    uploaderName = accountStore.account.value?.name,
+                    thumbnail = page.items.firstOrNull()?.thumbnail,
+                    videoCount = -1,
+                    firstPage = ItemPage<FeedItem>(page.items, page.next),
+                )
+                ItemPage<FeedItem>(page.items, page.next)
+            }
         },
-        more = { repo.playlistMore(it) },
+        more = { cursor ->
+            if (fromAccount) {
+                val page = account.list("", cursor as String)
+                ItemPage<FeedItem>(page.items, page.next)
+            } else {
+                repo.playlistMore(cursor)
+            }
+        },
     ).also { it.load() }
 }
 
