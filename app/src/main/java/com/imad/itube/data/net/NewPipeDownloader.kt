@@ -44,7 +44,9 @@ class NewPipeDownloader(context: android.content.Context, private val client: Ok
         // VISIONOS stream URLs are being cut off after the first megabyte right now (see
         // PlayerFallback.markNormalStreamsRefused): ask the backup clients first.
         val sent = request.dataToSend()
-        if (PlayerFallback.bypassNormalClient() && playerFallback.isStreamRequest(url, sent)) {
+        val streamRequest = playerFallback.isStreamRequest(url, sent)
+        if (streamRequest) PlayerFallback.newStreamRequest()
+        if (PlayerFallback.bypassNormalClient() && streamRequest) {
             playerFallback.retry(sent!!, normalStreamsRefused = true)?.let { text ->
                 return Response(200, "OK", emptyMap(), text, url)
             }

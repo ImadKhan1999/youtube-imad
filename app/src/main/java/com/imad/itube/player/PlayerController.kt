@@ -464,7 +464,7 @@ class PlayerController(
         loadJob?.cancel()
         loadJob = scope.launch {
             try {
-                val newInfo = repository.streamInfo(item.url)
+                val newInfo = streamInfoWithFallback(item.url)
                 info = newInfo
                 val details = repository.details(newInfo)
                 val qualities = StreamSelector.qualities(newInfo)
@@ -511,6 +511,34 @@ class PlayerController(
             } catch (e: Exception) {
                 Log.w(TAG, "Couldn't load ${item.url}", e)
                 _state.update { it.copy(loading = false, error = friendlyError(e)) }
+            }
+        }
+    }
+
+    /**
+     * The video's streams. When they came from a backup client and the extractor couldn't use
+     * that answer (it fails with "Could not get any stream"), that client is dropped and the next
+     * one is asked; when none is left the normal client is used again.
+     */
+    private suspend fun streamInfoWithFallback(url: String): StreamInfo {
+        var attempts = 0
+        while (true) {
+            try {
+                return repository.streamInfo(url)
+            } catch (e: org.schabi.newpipe.extractor.exceptions.ExtractionException) {
+                // Not for "private", "age-restricted" and the like: another client won't change those.
+                if (e is org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException) throw e
+                attempts++
+                val bad = PlayerFallback.markLastUsedBad()
+                when {
+                    bad != null && attempts <= MAX_BACKUP_ATTEMPTS ->
+                        Log.w(TAG, "Backup client $bad gave no usable streams, trying the next", e)
+                    PlayerFallback.bypassNormalClient() && attempts <= MAX_BACKUP_ATTEMPTS + 1 -> {
+                        Log.w(TAG, "No backup client worked, back to the normal client", e)
+                        PlayerFallback.clearNormalStreamsRefused()
+                    }
+                    else -> throw e
+                }
             }
         }
     }
@@ -588,13 +616,21 @@ class PlayerController(
         }
     }
 
-    private fun friendlyError(e: Exception): String = com.imad.itube.data.playbackErrorMessage(e)
+    private fun friendlyError(e: Exception): String {
+        val message = com.imad.itube.data.playbackErrorMessage(e)
+        if (!message.startsWith("Could not get any stream")) return message
+        return "YouTube didn't give iTube a stream it can play for this video. Tap retry." +
+            (PlayerFallback.lastReport?.let { "\n\nBackup methods: $it" } ?: "")
+    }
 
     private companion object {
         const val TAG = "PlayerController"
 
         /** 403s in a row one video may recover from before the error is shown. */
         const val MAX_RECOVERIES = 6
+
+        /** Backup clients one load may go through after the extractor rejects an answer. */
+        const val MAX_BACKUP_ATTEMPTS = 6
 
         /** Refresh URLs this long before they expire. */
         const val EXPIRY_MARGIN_MS = 60_000L

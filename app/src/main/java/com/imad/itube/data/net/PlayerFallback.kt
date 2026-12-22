@@ -100,19 +100,22 @@ internal class PlayerFallback(
             .getOrNull() ?: return null
         val videoId = original.string("videoId") ?: return null
         val cookies = accountCookies()?.takeIf { it.contains("SAPISID") || it.contains("__Secure-3PAPISID") }
+        // Picked from what yt-dlp uses in December 2026: iOS Producer needs neither the JS player
+        // nor a PO token; the TV client as a Samsung TV (anonymous) or an older TV app (signed
+        // in) works where the current TV app answers "the page needs to be reloaded". Android VR
+        // stream URLs have answered 403 for every format since August 2026, so it is only kept
+        // for the VPN case, where the request itself is refused, as a last direct-URL try.
         val clients = buildList {
-            // Android VR is under the same "first megabyte only" stream experiment as VISIONOS,
-            // so when that is why we are here it goes last among the direct-URL clients.
-            if (!normalStreamsRefused) add(ANDROID_VR)
+            add(IOS_PRODUCER)
             if (cookies != null) {
-                add(TV.signedIn())
-                add(WEB_SAFARI.signedIn())
+                add(TV_DOWNGRADED.signedIn())
+                if (!normalStreamsRefused) add(WEB_SAFARI.signedIn())
                 add(MWEB_PO.signedIn())
             }
-            add(TV)
+            add(TV_SAMSUNG)
             add(WEB_PO)
             add(MWEB_PO)
-            if (normalStreamsRefused) add(ANDROID_VR)
+            if (!normalStreamsRefused) add(ANDROID_VR)
             add(IOS)
         }
         val report = ArrayList<String>()
@@ -144,6 +147,7 @@ internal class PlayerFallback(
             if (result == OK && text != null) {
                 lastReport = report.joinToString("; ").take(600)
                 lastUsed = label
+                if (client.name == "TVHTML5") tvUserAgent = client.userAgent
                 return text
             }
         }
@@ -295,9 +299,31 @@ internal class PlayerFallback(
         val formats = ((streaming["adaptiveFormats"] as? JsonArray).orEmpty() + (streaming["formats"] as? JsonArray).orEmpty())
             .filterIsInstance<JsonObject>()
         if (needHls) return if (streaming.string("hlsManifestUrl") != null) OK else "no HLS"
-        val usable = formats.any { it["url"] != null || it["signatureCipher"] != null || it["cipher"] != null }
-        if (usable || streaming.string("hlsManifestUrl") != null) return OK
+        val usable = formats.filter { it["url"] != null || it["signatureCipher"] != null || it["cipher"] != null }
+        if (usable.isNotEmpty()) {
+            // The extractor drops every format whose signature or `n` it can't work out, and
+            // then fails with "Could not get any stream". Check one here so such an answer is
+            // passed over for the next client instead.
+            val problem = decodeProblem(usable.first(), videoId) ?: return OK
+            if (streaming.string("hlsManifestUrl") == null) return problem
+        }
+        if (streaming.string("hlsManifestUrl") != null) return OK
         return if (streaming["serverAbrStreamingUrl"] != null) "SABR only" else "no streams"
+    }
+
+    /** Why the extractor couldn't use [format]'s URL, or null if it can. */
+    private fun decodeProblem(format: JsonObject, videoId: String): String? = try {
+        var url = format.string("url")
+        if (url == null) {
+            val cipher = (format.string("signatureCipher") ?: format.string("cipher")).orEmpty()
+                .split('&').associate { it.substringBefore('=') to URLDecoder.decode(it.substringAfter('=', ""), "UTF-8") }
+            val sig = YoutubeJavaScriptPlayerManager.deobfuscateSignature(videoId, cipher["s"].orEmpty())
+            url = cipher["url"] + "&" + (cipher["sp"] ?: "signature") + "=" + sig
+        }
+        YoutubeJavaScriptPlayerManager.getUrlWithThrottlingParameterDeobfuscated(videoId, url)
+        null
+    } catch (e: Exception) {
+        "can't decode stream URLs (${e.message ?: e.javaClass.simpleName})".take(120)
     }
 
     /**
@@ -398,6 +424,16 @@ internal class PlayerFallback(
             normalStreamsRefusedAt = System.currentTimeMillis()
         }
 
+        /** A new video's streams are being asked for: forget which client gave the last ones. */
+        fun newStreamRequest() {
+            lastUsed = null
+        }
+
+        /** Stops bypassing VISIONOS (no backup client gave usable streams). */
+        fun clearNormalStreamsRefused() {
+            normalStreamsRefusedAt = 0L
+        }
+
         /** True while VISIONOS streams are being refused, so its answer shouldn't be used. */
         fun bypassNormalClient(): Boolean =
             System.currentTimeMillis() - normalStreamsRefusedAt < BYPASS_MS
@@ -421,6 +457,14 @@ internal class PlayerFallback(
         const val ANDROID_VR_UA =
             "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
         const val TV_UA = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+        const val TV_SAMSUNG_UA =
+            "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1"
+        const val IOS_PRODUCER_UA =
+            "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+
+        /** The User-Agent of the TV client last used; both TV variants' URLs say c=TVHTML5. */
+        @Volatile
+        private var tvUserAgent: String = TV_UA
         const val SAFARI_UA =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)"
         /** Chrome on Android, as in the user's working capture from m.youtube.com. */
@@ -447,13 +491,43 @@ internal class PlayerFallback(
             ),
         )
 
-        private val TV = Client(
+        private val TV_SAMSUNG = Client(
+            label = "Samsung TV",
+            name = "TVHTML5",
+            id = 7,
+            version = { "5.20260707" },
+            userAgent = TV_SAMSUNG_UA,
+            extra = mapOf(
+                "deviceMake" to "Samsung",
+                "deviceModel" to "UKS9800",
+                "osName" to "Tizen",
+                "osVersion" to "2.4.0",
+            ),
+            needsSignatureTimestamp = true,
+        )
+
+        private val TV_DOWNGRADED = Client(
             label = "TV",
             name = "TVHTML5",
             id = 7,
-            version = { "7.20250923.13.00" },
+            version = { "5.20260707" },
             userAgent = TV_UA,
             needsSignatureTimestamp = true,
+        )
+
+        private val IOS_PRODUCER = Client(
+            label = "iOS Producer",
+            name = "IOS_PRODUCER",
+            id = 92,
+            version = { "0.147.945" },
+            userAgent = IOS_PRODUCER_UA,
+            extra = mapOf(
+                "deviceMake" to "Apple",
+                "deviceModel" to "iPhone16,2",
+                "osName" to "iPhone",
+                "osVersion" to "18.3.2.22D82",
+                "userAgent" to IOS_PRODUCER_UA,
+            ),
         )
 
         private val WEB_SAFARI = Client(
@@ -515,7 +589,8 @@ internal class PlayerFallback(
         fun userAgentFor(url: String): String = when {
             YoutubeParsingHelper.isVisionOsStreamingUrl(url) -> YoutubeParsingHelper.getVisionOsUserAgent(null)
             url.contains("c=ANDROID_VR") -> ANDROID_VR_UA
-            url.contains("c=TVHTML5") -> TV_UA
+            url.contains("c=IOS_PRODUCER") -> IOS_PRODUCER_UA
+            url.contains("c=TVHTML5") -> tvUserAgent
             url.contains("c=MWEB") -> MWEB_UA
             url.contains("c=IOS") || url.contains("/c/IOS/") -> IOS_UA
             url.contains("c=WEB") -> PoTokens.USER_AGENT

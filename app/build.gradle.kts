@@ -16,8 +16,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // Release builds get these from the tag, e.g. v1.2.3 -> 1.2.3 (see .github/workflows/release.yml).
-        versionName = providers.gradleProperty("itubeVersionName").getOrElse("1.3.5")
-        versionCode = providers.gradleProperty("itubeVersionCode").map(String::toInt).getOrElse(10305)
+        versionName = providers.gradleProperty("itubeVersionName").getOrElse("1.3.6")
+        versionCode = providers.gradleProperty("itubeVersionCode").map(String::toInt).getOrElse(10306)
         vectorDrawables.useSupportLibrary = true
 
         // Anonymous usage stats (Firebase Analytics). The Firebase config comes from the
