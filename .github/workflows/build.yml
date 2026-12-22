@@ -35,3 +35,14 @@ jobs:
             app/build/outputs/apk/debug/*.apk
             app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+      # One plain .apk to tap and install on a phone (no zip). It is the debug build
+      # (com.imad.itube.debug), which installs next to the released app.
+      - name: Name the test APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk iTube-test.apk
+
+      - name: Upload test APK (not zipped)
+        uses: actions/upload-artifact@v7
+        with:
+          path: iTube-test.apk
+          archive: false
